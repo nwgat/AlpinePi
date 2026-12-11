@@ -28,14 +28,14 @@ This builder creates a minimal (512MB) image with essential drivers, Wi-Fi suppo
 🛠️ **Usage**
 
 * git clone
-* `nano config` (to modify it for your preferces)
-* `nano cmdline` (to modify it for your preferces)
+* `nano config.txt` (to modify it for your preferences)
+* `nano cmdline.txt` (to modify it for your preferences)
 * `python3 build.py`
 
 
 3. **Flash the Image**
 
-Once the build finishes, you will see a file named similar to: `alpine-rpi-armhf-v3.23-20251214-123000.img.gz`
+Once the build finishes, you will see a file named similar to: `alpine-rpi-armhf-v3.25-20261208-123000.img.gz`
 Flash this file to your SD card using Raspberry Pi Imager or a similar tool.
 
 🧩 **Customization**
@@ -44,9 +44,10 @@ To change the image properties
 edit the variables at the top of build.py:
 
 ```
-ARCH = "armhf"           # Architecture (armhf, aarch64, etc.)
-ALPINE_BRANCH = "v3.23"  # Alpine version
-IMAGE_SIZE_MB = 512      # Initial image size (in MB)
+ARCH = "armhf"                                # Architecture (armhf, aarch64, etc.)
+ALPINE_BRANCH = "v3.25"                       # Alpine version
+ALPINE_MIRROR = "https://cdn.alpinelinux.org" # Alpine package mirror
+IMAGE_SIZE_MB = 512                           # Initial image size (in MB)
 ```
 
 

@@ -1,12 +1,13 @@
 import os
 import sys
 import subprocess
-import datetime
 import platform
 
 # --- CONFIGURATION -----------------------------------------------------------
 ARCH = "armhf"
-ALPINE_BRANCH = "v3.23"
+ALPINE_BRANCH = "v3.25"
+ALPINE_MIRROR = "https://cdn.alpinelinux.org"
+ALPINE_IMAGE = f"alpine:{ALPINE_BRANCH.lstrip('v')}"
 IMAGE_SIZE_MB = 512
 ROOTFS = "/tmp/alpine-build"
 BOOTFS = "/tmp/alpine-boot"
@@ -18,6 +19,7 @@ set -e
 # Redefine variables inside container
 ARCH="{ARCH}"
 ALPINE_BRANCH="{ALPINE_BRANCH}"
+ALPINE_MIRROR="{ALPINE_MIRROR}"
 IMAGE_SIZE_MB={IMAGE_SIZE_MB}
 ROOTFS="{ROOTFS}"
 BOOTFS="{BOOTFS}"
@@ -39,8 +41,8 @@ install_packages() {{
     echo "--> 2. Installing base system and packages..."
     apk --root "$ROOTFS" --initdb --arch "$ARCH" \\
         --allow-untrusted \\
-        --repository "http://dl-cdn.alpinelinux.org/alpine/$ALPINE_BRANCH/main" \\
-        --repository "http://dl-cdn.alpinelinux.org/alpine/$ALPINE_BRANCH/community" \\
+        --repository "$ALPINE_MIRROR/$ALPINE_BRANCH/main" \\
+        --repository "$ALPINE_MIRROR/$ALPINE_BRANCH/community" \\
         add \\
         alpine-base \\
         alpine-conf \\
@@ -81,6 +83,12 @@ configure_system() {{
 
     # --- CRITICAL FIX: ENABLE WIFI DRIVERS ---
     echo "brcmfmac" > "$ROOTFS/etc/modules"
+
+    # Configure APK repositories for Alpine 3.25 default CDN mirror
+    cat <<REPOS > "$ROOTFS/etc/apk/repositories"
+$ALPINE_MIRROR/$ALPINE_BRANCH/main
+$ALPINE_MIRROR/$ALPINE_BRANCH/community
+REPOS
 
     # Hostname
     echo "alpine-pi" > "$ROOTFS/etc/hostname"
@@ -263,7 +271,6 @@ CONF
 generate_image() {{
     echo "--> 6. Generating Disk Image ($IMAGE_SIZE_MB MB)..."
 
-    rm -rf "$ROOTFS/boot/*" 2>/dev/null || true
     mv "$ROOTFS/boot"/* "$BOOTFS/" 2>/dev/null || true
 
     # 1. BOOT PARTITION
@@ -321,16 +328,16 @@ def main():
             print(f"Error: Required file '{f}' not found in current directory.")
             sys.exit(1)
 
-    print(f">>> Starting Alpine Builder for {ARCH} on {platform.system()}...")
+    print(f">>> Starting Alpine {ALPINE_BRANCH} Builder for {ARCH} on {platform.system()}...")
 
     # 2. Construct Docker Command
     docker_cmd = [
         "docker", "run", "-i", "--rm",
         "-v", f"{current_dir}:/output",
-        "-v", f"{os.path.join(current_dir, 'setup-interfaces-iwd.sh')}:/input/setup-interfaces-iwd.sh",
-        "-v", f"{os.path.join(current_dir, 'config.txt')}:/input/config.txt",
-        "-v", f"{os.path.join(current_dir, 'cmdline.txt')}:/input/cmdline.txt",
-        "alpine:latest",
+        "-v", f"{os.path.join(current_dir, 'setup-interfaces-iwd.sh')}:/input/setup-interfaces-iwd.sh:ro",
+        "-v", f"{os.path.join(current_dir, 'config.txt')}:/input/config.txt:ro",
+        "-v", f"{os.path.join(current_dir, 'cmdline.txt')}:/input/cmdline.txt:ro",
+        ALPINE_IMAGE,
         "/bin/sh"
     ]
 
