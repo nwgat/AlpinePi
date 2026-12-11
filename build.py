@@ -131,6 +131,7 @@ install_packages() {{
         openrc \\
         e2fsprogs \\
         e2fsprogs-extra \\
+        cloud-utils-growpart \\
         parted \\
         nano \\
         dropbear \\
@@ -213,13 +214,39 @@ depend() {{
 
 start() {{
     ebegin "Expanding root filesystem to fill SD card"
-    # 1. Expand Partition Table
-    parted -s /dev/mmcblk0 resizepart 2 100% || true
-    # 2. Resize Filesystem
-    resize2fs /dev/mmcblk0p2
-    # 3. Remove this script so it doesn't run again
+    ROOT_DEV=$(awk '$2 == "/" && $1 ~ "^/dev/" {{print $1; exit}}' /proc/mounts)
+    [ -z "$ROOT_DEV" ] && ROOT_DEV="/dev/mmcblk0p2"
+
+    case "$ROOT_DEV" in
+        *p[0-9]*)
+            DISK="${{ROOT_DEV%p*}}"
+            PART="${{ROOT_DEV##*p}}"
+            ;;
+        *)
+            DISK=$(echo "$ROOT_DEV" | sed 's/[0-9]*$//')
+            PART=$(echo "$ROOT_DEV" | sed 's/^[^0-9]*//')
+            ;;
+    esac
+
+    # 1. Expand Partition Table (growpart exits 0=changed, 1=nochange, 2=error)
+    growpart "$DISK" "$PART"
+    rc=$?
+    if [ "$rc" -ne 0 ] && [ "$rc" -ne 1 ]; then
+        eerror "growpart failed on $DISK partition $PART (exit $rc)"
+        eend 1
+        return 1
+    fi
+
+    # 2. Resize Filesystem online
+    if ! resize2fs "$ROOT_DEV"; then
+        eerror "resize2fs failed on $ROOT_DEV"
+        eend 1
+        return 1
+    fi
+
+    # 3. Remove this script only after successful resize
     rc-update del resize-rootfs default
-    eend $?
+    eend 0
 }}
 RESIZE_SERVICE
     chmod +x "$ROOTFS/etc/init.d/resize-rootfs"
@@ -386,8 +413,8 @@ generate_image() {{
     # 2. ROOT PARTITION
     ROOT_SIZE=$(( $IMAGE_SIZE_MB - 260 ))
 
-    # Double brackets {{ }} to pass literal shell variable to shell
-    mkfs.ext4 -L ROOT -d "$ROOTFS" root.img "${{ROOT_SIZE}}M"
+    # Force 4K blocks so online resize2fs works on large SD cards even when ROOT_SIZE < 512M
+    mkfs.ext4 -b 4096 -L ROOT -d "$ROOTFS" root.img "${{ROOT_SIZE}}M"
 
     # 3. COMBINE
     dd if=/dev/zero of=alpine-rpi.img bs=1M count="$IMAGE_SIZE_MB"
