@@ -1,26 +1,102 @@
+import argparse
 import os
 import sys
 import subprocess
 import platform
 
 # --- CONFIGURATION -----------------------------------------------------------
-ARCH = "armhf"
+DEFAULT_TARGET = "zero2w"
 ALPINE_BRANCH = "v3.25"
 ALPINE_MIRROR = "https://cdn.alpinelinux.org"
 ALPINE_IMAGE = f"alpine:{ALPINE_BRANCH.lstrip('v')}"
-IMAGE_SIZE_MB = 512
 ROOTFS = "/tmp/alpine-build"
 BOOTFS = "/tmp/alpine-boot"
 
+TARGETS = {
+    "pi1": {
+        "arch": "armhf",
+        "description": "Raspberry Pi 1 (A/B/A+/B+)",
+        "dtoverlay": "vc4-kms-v3d",
+        "has_eth": True,
+        "has_wifi": False,
+        "image_size_mb": 512,
+    },
+    "zero": {
+        "arch": "armhf",
+        "description": "Raspberry Pi Zero / Zero W",
+        "dtoverlay": "vc4-kms-v3d",
+        "has_eth": False,
+        "has_wifi": True,
+        "image_size_mb": 512,
+    },
+    "pi2": {
+        "arch": "armv7",
+        "description": "Raspberry Pi 2 Model B",
+        "dtoverlay": "vc4-kms-v3d",
+        "has_eth": True,
+        "has_wifi": False,
+        "image_size_mb": 768,
+    },
+    "zero2w": {
+        "arch": "aarch64",
+        "description": "Raspberry Pi Zero 2 W",
+        "dtoverlay": "vc4-kms-v3d",
+        "has_eth": False,
+        "has_wifi": True,
+        "image_size_mb": 768,
+    },
+    "pi3": {
+        "arch": "aarch64",
+        "description": "Raspberry Pi 3 (A+/B/B+)",
+        "dtoverlay": "vc4-kms-v3d",
+        "has_eth": True,
+        "has_wifi": True,
+        "image_size_mb": 768,
+    },
+    "pi4": {
+        "arch": "aarch64",
+        "description": "Raspberry Pi 4 (B/400/CM4)",
+        "dtoverlay": "vc4-kms-v3d",
+        "has_eth": True,
+        "has_wifi": True,
+        "image_size_mb": 768,
+    },
+    "pi5": {
+        "arch": "aarch64",
+        "description": "Raspberry Pi 5 (5/500/CM5)",
+        "dtoverlay": "vc4-kms-v3d-pi5",
+        "has_eth": True,
+        "has_wifi": True,
+        "image_size_mb": 768,
+    },
+}
+
+DOCKER_PLATFORMS = {
+    "aarch64": "linux/arm64",
+    "armv7": "linux/arm/v7",
+    "armhf": "linux/arm/v6",
+}
+
+
 # --- INTERNAL BUILD SCRIPT (Runs inside the Docker container) ----------------
-INTERNAL_SCRIPT = f"""
+def render_internal_script(target, arch, alpine_branch, alpine_mirror, image_size_mb, dtoverlay, has_eth, has_wifi):
+    interfaces_lines = ["auto lo", "iface lo inet loopback"]
+    if has_eth:
+        interfaces_lines.extend(["", "auto eth0", "iface eth0 inet dhcp"])
+    if has_wifi:
+        interfaces_lines.extend(["", "auto wlan0", "iface wlan0 inet dhcp"])
+    interfaces_content = "\n".join(interfaces_lines)
+
+    return f"""
 set -e
 
 # Redefine variables inside container
-ARCH="{ARCH}"
-ALPINE_BRANCH="{ALPINE_BRANCH}"
-ALPINE_MIRROR="{ALPINE_MIRROR}"
-IMAGE_SIZE_MB={IMAGE_SIZE_MB}
+TARGET="{target}"
+ARCH="{arch}"
+ALPINE_BRANCH="{alpine_branch}"
+ALPINE_MIRROR="{alpine_mirror}"
+IMAGE_SIZE_MB={image_size_mb}
+DTOVERLAY="{dtoverlay}"
 ROOTFS="{ROOTFS}"
 BOOTFS="{BOOTFS}"
 
@@ -63,23 +139,34 @@ install_packages() {{
         iwd \\
         wpa_supplicant \\
         iw
+
+    # Ensure initramfs-rpi is generated (in case triggers were deferred)
+    if [ ! -f "$ROOTFS/boot/initramfs-rpi" ]; then
+        KVER=$(ls "$ROOTFS/lib/modules" | head -n 1)
+        if [ -n "$KVER" ] && [ -x "$ROOTFS/sbin/mkinitfs" ]; then
+            echo "--> Generating initramfs-rpi for kernel $KVER..."
+            chroot "$ROOTFS" /sbin/mkinitfs -o /boot/initramfs-rpi "$KVER"
+        fi
+    fi
 }}
 
 configure_system() {{
     echo "--> 3. Configuring base services, Drivers, and Networking..."
-    
+
+    mkdir -p "$ROOTFS/etc/runlevels/boot" "$ROOTFS/etc/runlevels/sysinit" "$ROOTFS/etc/runlevels/default"
+
     # Basic boot/sysinit services
     for srv in bootmisc hostname syslog modules sysctl networking urandom; do
-        ln -s /etc/init.d/"$srv" "$ROOTFS/etc/runlevels/boot/$srv"
+        ln -sf /etc/init.d/"$srv" "$ROOTFS/etc/runlevels/boot/$srv"
     done
     for srv in devfs dmesg mdev; do
-        ln -s /etc/init.d/"$srv" "$ROOTFS/etc/runlevels/sysinit/$srv"
+        ln -sf /etc/init.d/"$srv" "$ROOTFS/etc/runlevels/sysinit/$srv"
     done
 
     # Default services (Networking, D-Bus, Dropbear, NTPD)
-    ln -s /etc/init.d/dbus "$ROOTFS/etc/runlevels/default/dbus"
-    ln -s /etc/init.d/dropbear "$ROOTFS/etc/runlevels/default/dropbear"
-    ln -s /etc/init.d/ntpd "$ROOTFS/etc/runlevels/default/ntpd"
+    ln -sf /etc/init.d/dbus "$ROOTFS/etc/runlevels/default/dbus"
+    ln -sf /etc/init.d/dropbear "$ROOTFS/etc/runlevels/default/dropbear"
+    ln -sf /etc/init.d/ntpd "$ROOTFS/etc/runlevels/default/ntpd"
 
     # --- CRITICAL FIX: ENABLE WIFI DRIVERS ---
     echo "brcmfmac" > "$ROOTFS/etc/modules"
@@ -95,11 +182,7 @@ REPOS
 
     # Network Interfaces
     cat <<NET > "$ROOTFS/etc/network/interfaces"
-auto lo
-iface lo inet loopback
-
-auto wlan0
-iface wlan0 inet dhcp
+{interfaces_content}
 NET
 
     # Configure Dropbear
@@ -140,7 +223,7 @@ start() {{
 }}
 RESIZE_SERVICE
     chmod +x "$ROOTFS/etc/init.d/resize-rootfs"
-    ln -s /etc/init.d/resize-rootfs "$ROOTFS/etc/runlevels/default/resize-rootfs"
+    ln -sf /etc/init.d/resize-rootfs "$ROOTFS/etc/runlevels/default/resize-rootfs"
 
     # --- SHOW IP SERVICE ---
     cat <<'IP_SERVICE' > "$ROOTFS/etc/init.d/show-ip"
@@ -153,13 +236,18 @@ start() {{
     ebegin "Synchronizing system clock and checking IP Address"
     rc-service ntpd restart
     sleep 5 
-    IP_WLAN=$(ip a show wlan0 | grep 'inet ' | awk '{{print $2}}' | cut -d/ -f1)
-    
+    IP_ETH=$(ip a show eth0 2>/dev/null | grep 'inet ' | awk '{{print $2}}' | cut -d/ -f1)
+    IP_WLAN=$(ip a show wlan0 2>/dev/null | grep 'inet ' | awk '{{print $2}}' | cut -d/ -f1)
+
     echo -e "\\n\\n*************************************************************" > /dev/tty1
-    if [ ! -z "$IP_WLAN" ]; then
+    if [ -n "$IP_ETH" ]; then
+        echo -e "* IP ADDRESS (ETH0):  $IP_ETH" >> /dev/tty1
+    fi
+    if [ -n "$IP_WLAN" ]; then
         echo -e "* IP ADDRESS (WLAN0): $IP_WLAN" >> /dev/tty1
-    else
-        echo -e "* IP ADDRESS (WLAN0): Not found" >> /dev/tty1
+    fi
+    if [ -z "$IP_ETH" ] && [ -z "$IP_WLAN" ]; then
+        echo -e "* IP ADDRESS: Not found" >> /dev/tty1
     fi
     echo -e "* SSH ENABLED (Dropbear): Login as root" >> /dev/tty1
     echo -e "*************************************************************\\n\\n" >> /dev/tty1
@@ -167,7 +255,7 @@ start() {{
 }}
 IP_SERVICE
     chmod +x "$ROOTFS/etc/init.d/show-ip"
-    ln -s /etc/init.d/show-ip "$ROOTFS/etc/runlevels/default/show-ip"
+    ln -sf /etc/init.d/show-ip "$ROOTFS/etc/runlevels/default/show-ip"
 
     # --- SETUP MIRRORS SERVICE (Run Once on Success) ---
     cat <<'MIRROR_SERVICE' > "$ROOTFS/etc/init.d/setup-mirrors"
@@ -225,12 +313,12 @@ start() {{
 }}
 MIRROR_SERVICE
     chmod +x "$ROOTFS/etc/init.d/setup-mirrors"
-    ln -s /etc/init.d/setup-mirrors "$ROOTFS/etc/runlevels/default/setup-mirrors"
+    ln -sf /etc/init.d/setup-mirrors "$ROOTFS/etc/runlevels/default/setup-mirrors"
 }}
 
 configure_bootloader() {{
     echo "--> 5. Finalizing bootloader configuration..."
-    
+
     # fstab
     cat <<FSTAB > "$ROOTFS/etc/fstab"
 /dev/mmcblk0p1 /boot vfat defaults 0 2
@@ -243,7 +331,7 @@ FSTAB
         echo "Copied custom cmdline.txt"
     else
         echo "WARNING: cmdline.txt not found, using default fallback"
-        echo "modules=loop,squashfs,sd-mod,usb-storage quiet root=/dev/mmcblk0p2 rootfstype=ext4 console=serial0,115200 console=tty1 video=Composite-1:720x576@50ie" > "$ROOTFS/boot/cmdline.txt"
+        echo "modules=loop,squashfs,sd-mod,usb-storage quiet root=/dev/mmcblk0p2 rootfstype=ext4 rootwait console=tty1" > "$ROOTFS/boot/cmdline.txt"
     fi
 
     # Copy config.txt from host mount
@@ -254,17 +342,25 @@ FSTAB
         echo "WARNING: config.txt not found, using default fallback"
         cat <<CONF > "$ROOTFS/boot/config.txt"
 kernel=vmlinuz-rpi
-initramfs initramfs-rpi
-include usercfg.txt
-dtoverlay=vc4-fkms-v3d,composite=1
-dtoverlay=miniuart-max-clock=3000000
-pi3-miniuart-freq=250000000
+initramfs initramfs-rpi followkernel
+dtoverlay=vc4-kms-v3d
 disable_overscan=1
-sdtv_mode=2
-sdtv_aspect=1
-max_framebuffers=2
-dtparam=audio=on
+include usercfg.txt
 CONF
+    fi
+
+    # Ensure arm_64bit matches target architecture (required on Pi Zero 2 W / Pi 3 for aarch64)
+    if [ "$ARCH" = "aarch64" ]; then
+        if ! grep -q '^arm_64bit=1' "$ROOTFS/boot/config.txt"; then
+            sed -i '1i arm_64bit=1' "$ROOTFS/boot/config.txt"
+        fi
+    else
+        sed -i '/^arm_64bit=1/d' "$ROOTFS/boot/config.txt"
+    fi
+
+    # Apply target-specific VC4 KMS overlay (e.g., vc4-kms-v3d-pi5 on Pi 5)
+    if grep -q '^dtoverlay=vc4-kms-v3d' "$ROOTFS/boot/config.txt"; then
+        sed -i "s|^dtoverlay=vc4-kms-v3d.*|dtoverlay=$DTOVERLAY|" "$ROOTFS/boot/config.txt"
     fi
 }}
 
@@ -273,6 +369,15 @@ generate_image() {{
 
     mv "$ROOTFS/boot"/* "$BOOTFS/" 2>/dev/null || true
 
+    # Verify critical boot files exist before assembling the image
+    for req in vmlinuz-rpi initramfs-rpi config.txt cmdline.txt; do
+        if [ ! -f "$BOOTFS/$req" ]; then
+            echo "ERROR: Required boot file '$req' is missing from $BOOTFS!"
+            ls -la "$BOOTFS"
+            exit 1
+        fi
+    done
+
     # 1. BOOT PARTITION
     dd if=/dev/zero of=boot.img bs=1M count=256
     mkfs.vfat -n BOOT -F 32 boot.img
@@ -280,7 +385,7 @@ generate_image() {{
 
     # 2. ROOT PARTITION
     ROOT_SIZE=$(( $IMAGE_SIZE_MB - 260 ))
-    
+
     # Double brackets {{ }} to pass literal shell variable to shell
     mkfs.ext4 -L ROOT -d "$ROOTFS" root.img "${{ROOT_SIZE}}M"
 
@@ -296,13 +401,13 @@ generate_image() {{
 
     # Calculated timestamp for filename (inside container)
     TIMESTAMP_FINAL=$(date +%Y%m%d-%H%M%S)
-    
-    # Double curly braces {{ARCH}} ensure shell sees '${ARCH}' and substitutes 'armhf'
-    FINAL_IMG_NAME_INNER="alpine-rpi-${{ARCH}}-${{ALPINE_BRANCH}}-${{TIMESTAMP_FINAL}}.img.gz"
+
+    # Double curly braces ensure shell expands target/arch/branch/timestamp
+    FINAL_IMG_NAME_INNER="alpine-${{TARGET}}-${{ARCH}}-${{ALPINE_BRANCH}}-${{TIMESTAMP_FINAL}}.img.gz"
 
     echo "--> Compressing to $FINAL_IMG_NAME_INNER..."
     gzip -c alpine-rpi.img > /output/"$FINAL_IMG_NAME_INNER"
-    
+
     echo ">>> Disk Image Build Complete. Output file: $FINAL_IMG_NAME_INNER"
 }}
 
@@ -318,7 +423,40 @@ main() {{
 main
 """
 
+
 def main():
+    target_help = ", ".join(
+        f"{name} ({cfg['arch']})" for name, cfg in TARGETS.items()
+    )
+    parser = argparse.ArgumentParser(
+        description="Build a custom Alpine Linux Raspberry Pi disk image."
+    )
+    parser.add_argument(
+        "-t", "--target",
+        default=DEFAULT_TARGET,
+        choices=list(TARGETS.keys()),
+        help=f"Target Raspberry Pi model (default: {DEFAULT_TARGET}). Options: {target_help}.",
+    )
+    parser.add_argument(
+        "--arch",
+        default=None,
+        choices=sorted(DOCKER_PLATFORMS.keys()),
+        help="Override target architecture (defaults to the architecture for --target).",
+    )
+    parser.add_argument(
+        "--size",
+        type=int,
+        default=None,
+        help="Override initial disk image size in MB (defaults to the size for --target).",
+    )
+    args = parser.parse_args()
+
+    target = args.target
+    target_cfg = TARGETS[target]
+    arch = args.arch or target_cfg["arch"]
+    image_size_mb = args.size or target_cfg["image_size_mb"]
+    docker_platform = DOCKER_PLATFORMS[arch]
+
     required_files = ["setup-interfaces-iwd.sh", "config.txt", "cmdline.txt"]
     current_dir = os.getcwd()
 
@@ -328,11 +466,26 @@ def main():
             print(f"Error: Required file '{f}' not found in current directory.")
             sys.exit(1)
 
-    print(f">>> Starting Alpine {ALPINE_BRANCH} Builder for {ARCH} on {platform.system()}...")
+    print(
+        f">>> Starting Alpine {ALPINE_BRANCH} Builder for {target} "
+        f"({target_cfg['description']}, {arch} / {docker_platform}) on {platform.system()}..."
+    )
+
+    internal_script = render_internal_script(
+        target=target,
+        arch=arch,
+        alpine_branch=ALPINE_BRANCH,
+        alpine_mirror=ALPINE_MIRROR,
+        image_size_mb=image_size_mb,
+        dtoverlay=target_cfg["dtoverlay"],
+        has_eth=target_cfg["has_eth"],
+        has_wifi=target_cfg["has_wifi"],
+    )
 
     # 2. Construct Docker Command
     docker_cmd = [
         "docker", "run", "-i", "--rm",
+        "--platform", docker_platform,
         "-v", f"{current_dir}:/output",
         "-v", f"{os.path.join(current_dir, 'setup-interfaces-iwd.sh')}:/input/setup-interfaces-iwd.sh:ro",
         "-v", f"{os.path.join(current_dir, 'config.txt')}:/input/config.txt:ro",
@@ -343,10 +496,10 @@ def main():
 
     # 3. Execute Docker
     try:
-        process = subprocess.run(
+        subprocess.run(
             docker_cmd,
-            input=INTERNAL_SCRIPT.encode('utf-8'), 
-            check=True
+            input=internal_script.encode("utf-8"),
+            check=True,
         )
     except subprocess.CalledProcessError as e:
         print(f"\n!!! Build Failed with error code {e.returncode} !!!")
@@ -354,6 +507,7 @@ def main():
     except FileNotFoundError:
         print("\n!!! Error: Docker not found. Is it installed and in your PATH? !!!")
         sys.exit(1)
+
 
 if __name__ == "__main__":
     main()
