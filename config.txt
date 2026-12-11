@@ -1,6 +1,6 @@
+arm_64bit=1
 kernel=vmlinuz-rpi
-initramfs initramfs-rpi
-include usercfg.txt
-dtoverlay=vc4-fkms-v3d
-dtoverlay=miniuart-max-clock=3000000
+initramfs initramfs-rpi followkernel
+dtoverlay=vc4-kms-v3d
 disable_overscan=1
+include usercfg.txt
