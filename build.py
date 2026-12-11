@@ -5,13 +5,71 @@ import subprocess
 import platform
 
 # --- CONFIGURATION -----------------------------------------------------------
-ARCH = "aarch64"  # aarch64 (Pi Zero 2 W, Pi 3/4/5), armv7 (Pi 2/3 32-bit), armhf (Pi Zero/1)
+DEFAULT_TARGET = "zero2w"
 ALPINE_BRANCH = "v3.25"
 ALPINE_MIRROR = "https://cdn.alpinelinux.org"
 ALPINE_IMAGE = f"alpine:{ALPINE_BRANCH.lstrip('v')}"
-IMAGE_SIZE_MB = 768
 ROOTFS = "/tmp/alpine-build"
 BOOTFS = "/tmp/alpine-boot"
+
+TARGETS = {
+    "pi1": {
+        "arch": "armhf",
+        "description": "Raspberry Pi 1 (A/B/A+/B+)",
+        "dtoverlay": "vc4-kms-v3d",
+        "has_eth": True,
+        "has_wifi": False,
+        "image_size_mb": 512,
+    },
+    "zero": {
+        "arch": "armhf",
+        "description": "Raspberry Pi Zero / Zero W",
+        "dtoverlay": "vc4-kms-v3d",
+        "has_eth": False,
+        "has_wifi": True,
+        "image_size_mb": 512,
+    },
+    "pi2": {
+        "arch": "armv7",
+        "description": "Raspberry Pi 2 Model B",
+        "dtoverlay": "vc4-kms-v3d",
+        "has_eth": True,
+        "has_wifi": False,
+        "image_size_mb": 768,
+    },
+    "zero2w": {
+        "arch": "aarch64",
+        "description": "Raspberry Pi Zero 2 W",
+        "dtoverlay": "vc4-kms-v3d",
+        "has_eth": False,
+        "has_wifi": True,
+        "image_size_mb": 768,
+    },
+    "pi3": {
+        "arch": "aarch64",
+        "description": "Raspberry Pi 3 (A+/B/B+)",
+        "dtoverlay": "vc4-kms-v3d",
+        "has_eth": True,
+        "has_wifi": True,
+        "image_size_mb": 768,
+    },
+    "pi4": {
+        "arch": "aarch64",
+        "description": "Raspberry Pi 4 (B/400/CM4)",
+        "dtoverlay": "vc4-kms-v3d",
+        "has_eth": True,
+        "has_wifi": True,
+        "image_size_mb": 768,
+    },
+    "pi5": {
+        "arch": "aarch64",
+        "description": "Raspberry Pi 5 (5/500/CM5)",
+        "dtoverlay": "vc4-kms-v3d-pi5",
+        "has_eth": True,
+        "has_wifi": True,
+        "image_size_mb": 768,
+    },
+}
 
 DOCKER_PLATFORMS = {
     "aarch64": "linux/arm64",
@@ -21,15 +79,24 @@ DOCKER_PLATFORMS = {
 
 
 # --- INTERNAL BUILD SCRIPT (Runs inside the Docker container) ----------------
-def render_internal_script(arch, alpine_branch, alpine_mirror, image_size_mb):
+def render_internal_script(target, arch, alpine_branch, alpine_mirror, image_size_mb, dtoverlay, has_eth, has_wifi):
+    interfaces_lines = ["auto lo", "iface lo inet loopback"]
+    if has_eth:
+        interfaces_lines.extend(["", "auto eth0", "iface eth0 inet dhcp"])
+    if has_wifi:
+        interfaces_lines.extend(["", "auto wlan0", "iface wlan0 inet dhcp"])
+    interfaces_content = "\n".join(interfaces_lines)
+
     return f"""
 set -e
 
 # Redefine variables inside container
+TARGET="{target}"
 ARCH="{arch}"
 ALPINE_BRANCH="{alpine_branch}"
 ALPINE_MIRROR="{alpine_mirror}"
 IMAGE_SIZE_MB={image_size_mb}
+DTOVERLAY="{dtoverlay}"
 ROOTFS="{ROOTFS}"
 BOOTFS="{BOOTFS}"
 
@@ -115,11 +182,7 @@ REPOS
 
     # Network Interfaces
     cat <<NET > "$ROOTFS/etc/network/interfaces"
-auto lo
-iface lo inet loopback
-
-auto wlan0
-iface wlan0 inet dhcp
+{interfaces_content}
 NET
 
     # Configure Dropbear
@@ -173,13 +236,18 @@ start() {{
     ebegin "Synchronizing system clock and checking IP Address"
     rc-service ntpd restart
     sleep 5 
-    IP_WLAN=$(ip a show wlan0 | grep 'inet ' | awk '{{print $2}}' | cut -d/ -f1)
-    
+    IP_ETH=$(ip a show eth0 2>/dev/null | grep 'inet ' | awk '{{print $2}}' | cut -d/ -f1)
+    IP_WLAN=$(ip a show wlan0 2>/dev/null | grep 'inet ' | awk '{{print $2}}' | cut -d/ -f1)
+
     echo -e "\\n\\n*************************************************************" > /dev/tty1
-    if [ ! -z "$IP_WLAN" ]; then
+    if [ -n "$IP_ETH" ]; then
+        echo -e "* IP ADDRESS (ETH0):  $IP_ETH" >> /dev/tty1
+    fi
+    if [ -n "$IP_WLAN" ]; then
         echo -e "* IP ADDRESS (WLAN0): $IP_WLAN" >> /dev/tty1
-    else
-        echo -e "* IP ADDRESS (WLAN0): Not found" >> /dev/tty1
+    fi
+    if [ -z "$IP_ETH" ] && [ -z "$IP_WLAN" ]; then
+        echo -e "* IP ADDRESS: Not found" >> /dev/tty1
     fi
     echo -e "* SSH ENABLED (Dropbear): Login as root" >> /dev/tty1
     echo -e "*************************************************************\\n\\n" >> /dev/tty1
@@ -289,6 +357,11 @@ CONF
     else
         sed -i '/^arm_64bit=1/d' "$ROOTFS/boot/config.txt"
     fi
+
+    # Apply target-specific VC4 KMS overlay (e.g., vc4-kms-v3d-pi5 on Pi 5)
+    if grep -q '^dtoverlay=vc4-kms-v3d' "$ROOTFS/boot/config.txt"; then
+        sed -i "s|^dtoverlay=vc4-kms-v3d.*|dtoverlay=$DTOVERLAY|" "$ROOTFS/boot/config.txt"
+    fi
 }}
 
 generate_image() {{
@@ -329,8 +402,8 @@ generate_image() {{
     # Calculated timestamp for filename (inside container)
     TIMESTAMP_FINAL=$(date +%Y%m%d-%H%M%S)
 
-    # Double curly braces {{ARCH}} ensure shell sees '${ARCH}'
-    FINAL_IMG_NAME_INNER="alpine-rpi-${{ARCH}}-${{ALPINE_BRANCH}}-${{TIMESTAMP_FINAL}}.img.gz"
+    # Double curly braces ensure shell expands target/arch/branch/timestamp
+    FINAL_IMG_NAME_INNER="alpine-${{TARGET}}-${{ARCH}}-${{ALPINE_BRANCH}}-${{TIMESTAMP_FINAL}}.img.gz"
 
     echo "--> Compressing to $FINAL_IMG_NAME_INNER..."
     gzip -c alpine-rpi.img > /output/"$FINAL_IMG_NAME_INNER"
@@ -352,23 +425,36 @@ main
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Build a custom Alpine Linux Raspberry Pi disk image.")
+    target_help = ", ".join(
+        f"{name} ({cfg['arch']})" for name, cfg in TARGETS.items()
+    )
+    parser = argparse.ArgumentParser(
+        description="Build a custom Alpine Linux Raspberry Pi disk image."
+    )
+    parser.add_argument(
+        "-t", "--target",
+        default=DEFAULT_TARGET,
+        choices=list(TARGETS.keys()),
+        help=f"Target Raspberry Pi model (default: {DEFAULT_TARGET}). Options: {target_help}.",
+    )
     parser.add_argument(
         "--arch",
-        default=ARCH,
+        default=None,
         choices=sorted(DOCKER_PLATFORMS.keys()),
-        help=f"Target architecture (default: {ARCH}). Use aarch64 for Pi Zero 2 W / Pi 3/4/5, armhf for Pi Zero/1.",
+        help="Override target architecture (defaults to the architecture for --target).",
     )
     parser.add_argument(
         "--size",
         type=int,
-        default=IMAGE_SIZE_MB,
-        help=f"Initial disk image size in MB (default: {IMAGE_SIZE_MB}).",
+        default=None,
+        help="Override initial disk image size in MB (defaults to the size for --target).",
     )
     args = parser.parse_args()
 
-    arch = args.arch
-    image_size_mb = args.size
+    target = args.target
+    target_cfg = TARGETS[target]
+    arch = args.arch or target_cfg["arch"]
+    image_size_mb = args.size or target_cfg["image_size_mb"]
     docker_platform = DOCKER_PLATFORMS[arch]
 
     required_files = ["setup-interfaces-iwd.sh", "config.txt", "cmdline.txt"]
@@ -380,9 +466,21 @@ def main():
             print(f"Error: Required file '{f}' not found in current directory.")
             sys.exit(1)
 
-    print(f">>> Starting Alpine {ALPINE_BRANCH} Builder for {arch} ({docker_platform}) on {platform.system()}...")
+    print(
+        f">>> Starting Alpine {ALPINE_BRANCH} Builder for {target} "
+        f"({target_cfg['description']}, {arch} / {docker_platform}) on {platform.system()}..."
+    )
 
-    internal_script = render_internal_script(arch, ALPINE_BRANCH, ALPINE_MIRROR, image_size_mb)
+    internal_script = render_internal_script(
+        target=target,
+        arch=arch,
+        alpine_branch=ALPINE_BRANCH,
+        alpine_mirror=ALPINE_MIRROR,
+        image_size_mb=image_size_mb,
+        dtoverlay=target_cfg["dtoverlay"],
+        has_eth=target_cfg["has_eth"],
+        has_wifi=target_cfg["has_wifi"],
+    )
 
     # 2. Construct Docker Command
     docker_cmd = [

@@ -30,24 +30,32 @@ This builder creates a minimal (768MB) image with essential drivers, Wi-Fi suppo
 * git clone
 * `nano config.txt` (to modify it for your preferences)
 * `nano cmdline.txt` (to modify it for your preferences)
-* `python3 build.py` (defaults to `aarch64` for Pi Zero 2 W / Pi 3 / 4 / 5; pass `--arch armhf` for Pi Zero W / Pi 1 or `--arch armv7` for 32-bit Pi 2 / 3)
+* `python3 build.py -t zero2w` (or `-t pi4`, `-t pi5`, `-t pi3`, `-t pi2`, `-t zero`, `-t pi1`)
+
+| Target (`-t`) | Model | Architecture | Default Size |
+| :--- | :--- | :--- | :--- |
+| `pi1` | Raspberry Pi 1 (A/B/A+/B+) | `armhf` | 512MB |
+| `zero` | Raspberry Pi Zero / Zero W | `armhf` | 512MB |
+| `pi2` | Raspberry Pi 2 Model B | `armv7` | 768MB |
+| `zero2w` *(default)* | Raspberry Pi Zero 2 W | `aarch64` | 768MB |
+| `pi3` | Raspberry Pi 3 (A+/B/B+) | `aarch64` | 768MB |
+| `pi4` | Raspberry Pi 4 (B/400/CM4) | `aarch64` | 768MB |
+| `pi5` | Raspberry Pi 5 (5/500/CM5) | `aarch64` | 768MB |
 
 
 3. **Flash the Image**
 
-Once the build finishes, you will see a file named similar to: `alpine-rpi-aarch64-v3.25-20261211-123000.img.gz`
+Once the build finishes, you will see a file named similar to: `alpine-zero2w-aarch64-v3.25-20261211-123000.img.gz`
 Flash this file to your SD card using Raspberry Pi Imager or a similar tool.
 
 🧩 **Customization**
 
-To change the image properties
-edit the variables at the top of build.py (or pass `--arch` / `--size`):
+To change defaults, edit the variables at the top of `build.py` (or pass `-t` / `--arch` / `--size`):
 
 ```
-ARCH = "aarch64"                              # aarch64 (Pi Zero 2 W / Pi 3/4/5), armv7, armhf (Pi Zero/1)
+DEFAULT_TARGET = "zero2w"                     # pi1, zero, pi2, zero2w, pi3, pi4, pi5
 ALPINE_BRANCH = "v3.25"                       # Alpine version
 ALPINE_MIRROR = "https://cdn.alpinelinux.org" # Alpine package mirror
-IMAGE_SIZE_MB = 768                           # Initial image size (in MB)
 ```
 
 
